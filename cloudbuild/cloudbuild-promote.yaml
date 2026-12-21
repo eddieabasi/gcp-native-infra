@@ -1,0 +1,40 @@
+# Promote an existing image digest into another environment without rebuilding.
+# Pass the digest from Artifact Registry so staging and prod run the same bits
+# that were tested in the source environment.
+#
+# Manual trigger substitutions:
+#   _SOURCE_ENVIRONMENT=dev
+#   _ENVIRONMENT=staging
+#   _IMAGE_DIGEST=us-central1-docker.pkg.dev/PROJECT/hello-images/hello@sha256:...
+
+substitutions:
+  _SOURCE_ENVIRONMENT: dev
+  _ENVIRONMENT: staging
+  _REGION: us-central1
+  _SERVICE_NAME: hello
+  _IMAGE_DIGEST: ''
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - id: promote
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        test -n "${_IMAGE_DIGEST}"
+        export PROJECT_ID="$PROJECT_ID"
+        export REGION="${_REGION}"
+        export SOURCE_ENVIRONMENT="${_SOURCE_ENVIRONMENT}"
+        export ENVIRONMENT="${_ENVIRONMENT}"
+        export SERVICE_NAME="${_SERVICE_NAME}"
+        export CONTAINER_IMAGE="${_IMAGE_DIGEST}"
+        chmod +x scripts/*.sh
+        ./scripts/promote.sh
+        ./scripts/validate.sh
+    waitFor: ['-']
+
+timeout: 1800s

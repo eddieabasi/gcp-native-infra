@@ -1,0 +1,95 @@
+# Build the sample service, push it to Artifact Registry, and deploy Cloud Run.
+# The pipeline authenticates as the Cloud Build service account. It does not
+# download a JSON key.
+#
+# Trigger example:
+#   gcloud builds triggers create github \
+#     --name=hello-deploy-dev \
+#     --region=us-central1 \
+#     --repo-owner=eddieabasi \
+#     --repo-name=gcp-native-infra \
+#     --branch-pattern='^main$' \
+#     --build-config=cloudbuild/cloudbuild-deploy.yaml \
+#     --substitutions=_ENVIRONMENT=dev \
+#     --service-account=projects/$PROJECT_ID/serviceAccounts/hello-build-dev@$PROJECT_ID.iam.gserviceaccount.com
+
+substitutions:
+  _ENVIRONMENT: dev
+  _REGION: us-central1
+  _SERVICE_NAME: hello
+  _ARTIFACT_REPO: hello-images
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - id: unit-test
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        pip install --quiet -r sample-service/requirements-dev.txt pytest
+        PYTHONPATH=. python -m pytest -q tests sample-service/tests
+    waitFor: ['-']
+
+  - id: build-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:${_ENVIRONMENT}
+      - ./sample-service
+    waitFor: ['unit-test']
+
+  - id: push-sha
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA
+    waitFor: ['build-image']
+
+  - id: push-env
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:${_ENVIRONMENT}
+    waitFor: ['build-image']
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export PROJECT_ID="$PROJECT_ID"
+        export REGION="${_REGION}"
+        export ENVIRONMENT="${_ENVIRONMENT}"
+        export SERVICE_NAME="${_SERVICE_NAME}"
+        export ARTIFACT_REPO="${_ARTIFACT_REPO}"
+        export CONTAINER_IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA"
+        chmod +x scripts/*.sh
+        ./scripts/deploy-service.sh
+    waitFor: ['push-sha', 'push-env']
+
+  - id: smoke
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        SERVICE="${_SERVICE_NAME}-${_ENVIRONMENT}"
+        URL="$(gcloud run services describe "$$SERVICE" --region="${_REGION}" --format='value(status.url)')"
+        # Identity token is minted for the attached Cloud Build service account.
+        TOKEN="$(gcloud auth print-identity-token)"
+        curl --fail --silent --show-error \
+          -H "Authorization: Bearer $$TOKEN" \
+          "$$URL/healthz"
+    waitFor: ['deploy']
+
+timeout: 1800s
