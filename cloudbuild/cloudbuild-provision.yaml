@@ -1,0 +1,47 @@
+# Run idempotent provisioning scripts from Cloud Build using a dedicated
+# service account. Do not use a downloaded JSON key.
+#
+# The build identity needs enough rights to create the resources in
+# scripts/provision-all.sh. Grant those rights to a provisioner service
+# account, or run this pipeline from an operator workstation instead.
+#
+# Trigger example (manual):
+#   gcloud builds triggers create manual \
+#     --name=hello-provision-dev \
+#     --region=us-central1 \
+#     --build-config=cloudbuild/cloudbuild-provision.yaml \
+#     --substitutions=_ENVIRONMENT=dev
+
+substitutions:
+  _ENVIRONMENT: dev
+  _REGION: us-central1
+  _SERVICE_NAME: hello
+  _SQL_IP_MODE: private
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+# Attach a custom service account when you create the trigger:
+#   --service-account=projects/$PROJECT_ID/serviceAccounts/hello-build-dev@$PROJECT_ID.iam.gserviceaccount.com
+# Cloud Build then impersonates that account. No long-lived key is stored.
+
+steps:
+  - id: provision
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export PROJECT_ID="$PROJECT_ID"
+        export REGION="${_REGION}"
+        export ENVIRONMENT="${_ENVIRONMENT}"
+        export SERVICE_NAME="${_SERVICE_NAME}"
+        export SQL_IP_MODE="${_SQL_IP_MODE}"
+        export DRY_RUN=0
+        chmod +x scripts/*.sh
+        ./scripts/provision-all.sh
+        ./scripts/validate.sh
+    waitFor: ['-']
+
+timeout: 3600s

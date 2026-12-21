@@ -1,0 +1,102 @@
+# Multi-stage pipeline: test, build, push, provision supporting resources,
+# deploy Cloud Run, then smoke-check /healthz.
+#
+# Supporting infrastructure is provisioned idempotently before deploy so a
+# first run can create missing secrets, SQL, and Pub/Sub resources. Later
+# runs update in place.
+#
+# Create a trigger as documented in docs/triggers.md.
+
+substitutions:
+  _ENVIRONMENT: dev
+  _REGION: us-central1
+  _SERVICE_NAME: hello
+  _ARTIFACT_REPO: hello-images
+  _SQL_IP_MODE: private
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - id: test
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        pip install --quiet -r sample-service/requirements-dev.txt pytest
+        PYTHONPATH=. python -m pytest -q tests sample-service/tests
+    waitFor: ['-']
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA
+      - ./sample-service
+    waitFor: ['test']
+
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA
+    waitFor: ['build']
+
+  - id: provision
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export PROJECT_ID="$PROJECT_ID"
+        export REGION="${_REGION}"
+        export ENVIRONMENT="${_ENVIRONMENT}"
+        export SERVICE_NAME="${_SERVICE_NAME}"
+        export SQL_IP_MODE="${_SQL_IP_MODE}"
+        export ARTIFACT_REPO="${_ARTIFACT_REPO}"
+        chmod +x scripts/*.sh
+        ./scripts/provision-all.sh
+    waitFor: ['push']
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export PROJECT_ID="$PROJECT_ID"
+        export REGION="${_REGION}"
+        export ENVIRONMENT="${_ENVIRONMENT}"
+        export SERVICE_NAME="${_SERVICE_NAME}"
+        export ARTIFACT_REPO="${_ARTIFACT_REPO}"
+        export SQL_IP_MODE="${_SQL_IP_MODE}"
+        export CONTAINER_IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA"
+        chmod +x scripts/*.sh
+        ./scripts/deploy-service.sh
+        ./scripts/validate.sh
+    waitFor: ['provision']
+
+  - id: smoke
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        SERVICE="${_SERVICE_NAME}-${_ENVIRONMENT}"
+        URL="$(gcloud run services describe "$$SERVICE" --region="${_REGION}" --format='value(status.url)')"
+        TOKEN="$(gcloud auth print-identity-token)"
+        curl --fail --silent --show-error \
+          -H "Authorization: Bearer $$TOKEN" \
+          "$$URL/healthz"
+    waitFor: ['deploy']
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_ARTIFACT_REPO}/hello:$SHORT_SHA
+
+timeout: 3600s
